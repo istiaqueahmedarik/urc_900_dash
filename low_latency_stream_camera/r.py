@@ -11,17 +11,27 @@ from common import (
 )
 
 import argparse
+import faulthandler
 import json
 import logging
 import math
 import os
+import selectors
 import socket
+import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    faulthandler.enable(all_threads=True)
+except Exception:
+    pass
+
+os.environ.setdefault("QT_QPA_PLATFORMTHEME", "generic")
 
 import gi
 
@@ -30,6 +40,72 @@ from gi.repository import Gst
 
 
 LOGGER = logging.getLogger("low_latency_stream.receiver")
+
+SPEED_MODE_WORKER_CODE = r"""
+import os
+import sys
+import time
+from pathlib import Path
+
+
+def normalize_topic(value):
+    topic = str(value or "/speed_mode").strip().replace(" ", "_")
+    if not topic:
+        return "/speed_mode"
+    if not topic.startswith("/"):
+        topic = "/" + topic
+    return topic
+
+
+def main():
+    topic = normalize_topic(sys.argv[1] if len(sys.argv) > 1 else "/speed_mode")
+    ros_log_dir = Path(
+        os.environ.get(
+            "ROS_LOG_DIR",
+            str(Path(os.environ.get("TMPDIR", "/tmp")) / "low_latency_stream_ros"),
+        )
+    )
+    ros_log_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("ROS_LOG_DIR", str(ros_log_dir))
+
+    import rclpy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import Bool
+
+    context = rclpy.Context()
+    rclpy.init(args=None, context=context)
+    node = rclpy.create_node("low_latency_receiver_speed_mode", context=context)
+    qos = QoSProfile(
+        depth=1,
+        durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        reliability=ReliabilityPolicy.RELIABLE,
+    )
+    publisher = node.create_publisher(Bool, topic, qos)
+    print("READY", flush=True)
+
+    try:
+        for line in sys.stdin:
+            command = line.strip().lower()
+            if command in {"quit", "exit", "stop"}:
+                break
+            message = Bool()
+            message.data = command in {"1", "true", "yes", "on"}
+            publisher.publish(message)
+            rclpy.spin_once(node, timeout_sec=0)
+            time.sleep(0.02)
+    finally:
+        node.destroy_publisher(publisher)
+        node.destroy_node()
+        if rclpy.ok(context=context):
+            rclpy.shutdown(context=context)
+
+
+try:
+    main()
+except BaseException as exc:
+    print(f"ERROR {type(exc).__name__}: {exc}", flush=True)
+    raise SystemExit(1)
+"""
 
 PYSIDE_IMPORT_ERROR: Exception | None = None
 try:
@@ -40,19 +116,6 @@ except Exception as exc:  # pragma: no cover - runtime dependency gate
     QtCore = QtGui = QtWidgets = None
     PYSIDE_AVAILABLE = False
     PYSIDE_IMPORT_ERROR = exc
-
-ROS_IMPORT_ERROR: Exception | None = None
-try:
-    import rclpy
-    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
-    from std_msgs.msg import Bool
-
-    ROS_AVAILABLE = True
-except Exception as exc:  # pragma: no cover - runtime dependency gate
-    rclpy = None
-    DurabilityPolicy = QoSProfile = ReliabilityPolicy = Bool = None
-    ROS_AVAILABLE = False
-    ROS_IMPORT_ERROR = exc
 
 
 def gst_quote(value: str) -> str:
@@ -329,63 +392,137 @@ def build_receiver_theme(accent: str) -> str:
 if PYSIDE_AVAILABLE:
 
     class SpeedModePublisher:
-        def __init__(self, topic: str) -> None:
-            if not ROS_AVAILABLE:
-                raise RuntimeError(
-                    f"ROS2 Python packages are unavailable: {ROS_IMPORT_ERROR}"
-            )
-
+        def __init__(self, topic: str, python_executable: str | None = None) -> None:
             self.topic = normalize_ros_topic_name(topic)
+            self._lock = threading.Lock()
+            self._closed = False
+            self._process: subprocess.Popen[str] | None = None
+            self._python_executable = python_executable
+            self._start_worker()
+
+        def _python_candidates(self) -> list[str]:
+            candidates = [
+                self._python_executable,
+                sys.executable,
+                "/usr/bin/python3",
+            ]
+            result: list[str] = []
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                if candidate in result:
+                    continue
+                if Path(candidate).exists():
+                    result.append(candidate)
+            return result
+
+        def _worker_environment(self) -> dict[str, str]:
+            env = dict(os.environ)
             ros_log_dir = Path(
-                os.environ.get(
+                env.get(
                     "ROS_LOG_DIR",
                     str(
-                        Path(os.environ.get("TMPDIR", "/tmp"))
+                        Path(env.get("TMPDIR", "/tmp"))
                         / "low_latency_stream_ros"
                     ),
                 )
             )
             ros_log_dir.mkdir(parents=True, exist_ok=True)
-            os.environ.setdefault("ROS_LOG_DIR", str(ros_log_dir))
-            self.context = rclpy.Context()
-            rclpy.init(args=None, context=self.context)
-            self.node = rclpy.create_node(
-                "low_latency_receiver_speed_mode",
-                context=self.context,
-            )
-            qos = QoSProfile(
-                depth=1,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
-                reliability=ReliabilityPolicy.RELIABLE,
-            )
-            self.publisher = self.node.create_publisher(Bool, self.topic, qos)
-            self._lock = threading.Lock()
-            self._closed = False
+            env.setdefault("ROS_LOG_DIR", str(ros_log_dir))
+            return env
+
+        def _start_worker(self) -> None:
+            errors: list[str] = []
+            for python in self._python_candidates():
+                try:
+                    process = subprocess.Popen(
+                        [
+                            python,
+                            "-u",
+                            "-c",
+                            SPEED_MODE_WORKER_CODE,
+                            self.topic,
+                        ],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        env=self._worker_environment(),
+                    )
+                    ready_message = self._read_worker_ready(process)
+                except Exception as exc:
+                    errors.append(f"{python}: {exc}")
+                    continue
+
+                if ready_message == "READY":
+                    self._process = process
+                    return
+
+                self._stop_process(process)
+                errors.append(f"{python}: {ready_message or 'worker did not start'}")
+
+            raise RuntimeError("; ".join(errors) or "ROS2 publisher worker unavailable")
+
+        def _read_worker_ready(self, process: subprocess.Popen[str]) -> str:
+            if process.stdout is None:
+                return "worker stdout unavailable"
+
+            selector = selectors.DefaultSelector()
+            try:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                events = selector.select(timeout=2.0)
+                if not events:
+                    return "worker startup timed out"
+                return process.stdout.readline().strip()
+            finally:
+                selector.close()
+
+        def _stop_process(self, process: subprocess.Popen[str]) -> None:
+            if process.stdin is not None and process.poll() is None:
+                try:
+                    process.stdin.write("quit\n")
+                    process.stdin.flush()
+                except Exception:
+                    pass
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1.0)
 
         def publish(self, enabled: bool) -> None:
             with self._lock:
                 if self._closed:
                     raise RuntimeError("speed mode publisher is closed")
+                if self._process is None or self._process.poll() is not None:
+                    self._start_worker()
+                if self._process is None or self._process.stdin is None:
+                    raise RuntimeError("speed mode publisher worker is unavailable")
 
-                message = Bool()
-                message.data = bool(enabled)
-                self.publisher.publish(message)
+                try:
+                    self._process.stdin.write(f"{str(bool(enabled)).lower()}\n")
+                    self._process.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    self._stop_process(self._process)
+                    self._process = None
+                    self._start_worker()
+                    if self._process is None or self._process.stdin is None:
+                        raise RuntimeError("speed mode publisher worker is unavailable")
+                    self._process.stdin.write(f"{str(bool(enabled)).lower()}\n")
+                    self._process.stdin.flush()
 
         def close(self) -> None:
             with self._lock:
                 if self._closed:
                     return
                 self._closed = True
-
-                try:
-                    self.node.destroy_publisher(self.publisher)
-                    self.node.destroy_node()
-                finally:
-                    try:
-                        if rclpy.ok(context=self.context):
-                            rclpy.shutdown(context=self.context)
-                    except Exception:
-                        pass
+                if self._process is not None:
+                    self._stop_process(self._process)
+                    self._process = None
 
     class MetadataListener(QtCore.QObject):
         metadata_received = QtCore.Signal(dict)
@@ -1126,7 +1263,6 @@ if PYSIDE_AVAILABLE:
             self._refresh_camera_sets()
             self.refresh_camera_list()
             self.statusBar().showMessage("Ready.")
-            self._init_speed_mode_publisher()
 
             listen = self.listen_config()
             self.metadata_listener = MetadataListener(
@@ -1154,6 +1290,7 @@ if PYSIDE_AVAILABLE:
                 self._apply_initial_window_size()
 
             QtCore.QTimer.singleShot(0, self._sync_responsive_layout)
+            QtCore.QTimer.singleShot(500, self._init_speed_mode_publisher)
             QtCore.QTimer.singleShot(250, self._auto_add_first_camera)
 
         def listen_config(self) -> dict[str, Any]:
@@ -1170,30 +1307,35 @@ if PYSIDE_AVAILABLE:
                 self.config.get("ui", {}).get("speed_mode_topic", "/speed_mode")
             )
 
+        def speed_mode_python(self) -> str | None:
+            configured = self.config.get("ui", {}).get("speed_mode_python")
+            return str(configured) if configured else None
+
         def _init_speed_mode_publisher(self) -> None:
-            topic = self.speed_mode_topic()
-            self.max_speed_button.setToolTip(f"Publish Bool to {topic}")
-            if not ROS_AVAILABLE:
-                self.max_speed_button.setEnabled(False)
-                self.max_speed_button.setToolTip(
-                    f"ROS2 publisher unavailable: {ROS_IMPORT_ERROR}"
-                )
-                LOGGER.warning("ROS2 speed mode publisher unavailable: %s",
-                               ROS_IMPORT_ERROR)
+            if self.speed_mode_publisher is not None:
                 return
 
+            topic = self.speed_mode_topic()
+            self.max_speed_button.setEnabled(False)
+            self.max_speed_button.setToolTip(f"Starting ROS2 publisher for {topic}")
+
             try:
-                self.speed_mode_publisher = SpeedModePublisher(topic)
+                self.speed_mode_publisher = SpeedModePublisher(
+                    topic,
+                    self.speed_mode_python(),
+                )
                 self.speed_mode_publisher.publish(False)
             except Exception as exc:
                 self.speed_mode_publisher = None
                 self.max_speed_button.setEnabled(False)
                 self.max_speed_button.setToolTip(
-                    f"ROS2 speed mode publisher failed: {exc}"
+                    f"ROS2 publisher unavailable: {exc}"
                 )
                 LOGGER.exception("Failed to initialize speed mode publisher")
                 return
 
+            self.max_speed_button.setEnabled(True)
+            self.max_speed_button.setToolTip(f"Publish Bool to {topic}")
             self.statusBar().showMessage(
                 f"Publishing max speed state on {topic} (default false).",
                 3000,
@@ -1506,7 +1648,8 @@ if PYSIDE_AVAILABLE:
             self.max_speed_button.setObjectName("ToggleButton")
             self.max_speed_button.setCheckable(True)
             self.max_speed_button.setFixedWidth(110)
-            self.max_speed_button.setToolTip("Publish false/true to speed mode")
+            self.max_speed_button.setEnabled(False)
+            self.max_speed_button.setToolTip("Starting speed mode publisher")
             right_header_layout.addWidget(self.toggle_sidebar_button)
             right_header_layout.addWidget(self.max_speed_button)
             right_header_layout.addStretch(1)
