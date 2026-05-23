@@ -186,6 +186,7 @@ def default_receiver_config() -> dict[str, Any]:
             "default_width": 1600,
             "default_height": 900,
             "theme_accent": "#37C8FF",
+            "speed_mode_topic": "/speed_mode",
             "feed_rotations": {},
         },
     }

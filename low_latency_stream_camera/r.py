@@ -9,7 +9,6 @@ from common import (
     sanitize_profile,
     write_yaml_file,
 )
-from gi.repository import Gst
 
 import argparse
 import json
@@ -27,6 +26,7 @@ from typing import Any
 import gi
 
 gi.require_version("Gst", "1.0")
+from gi.repository import Gst
 
 
 LOGGER = logging.getLogger("low_latency_stream.receiver")
@@ -41,6 +41,19 @@ except Exception as exc:  # pragma: no cover - runtime dependency gate
     PYSIDE_AVAILABLE = False
     PYSIDE_IMPORT_ERROR = exc
 
+ROS_IMPORT_ERROR: Exception | None = None
+try:
+    import rclpy
+    from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+    from std_msgs.msg import Bool
+
+    ROS_AVAILABLE = True
+except Exception as exc:  # pragma: no cover - runtime dependency gate
+    rclpy = None
+    DurabilityPolicy = QoSProfile = ReliabilityPolicy = Bool = None
+    ROS_AVAILABLE = False
+    ROS_IMPORT_ERROR = exc
+
 
 def gst_quote(value: str) -> str:
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
@@ -54,6 +67,20 @@ def normalize_rotation(value: Any) -> int:
         return 0
 
     return rotation if rotation in {0, 90, 180, 270} else 0
+
+
+def normalize_ros_topic_name(value: Any) -> str:
+    topic = str(value or "/speed_mode").strip().replace(" ", "_")
+    if not topic:
+        return "/speed_mode"
+    if not topic.startswith("/"):
+        topic = f"/{topic}"
+    return topic
+
+
+def safe_filename_part(value: str) -> str:
+    safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in value)
+    return safe.strip("_") or "camera"
 
 
 def parse_args() -> argparse.Namespace:
@@ -257,6 +284,14 @@ def build_receiver_theme(accent: str) -> str:
             border: 1px solid rgba(255,255,255,0.18);
             background: #1a2848;
         }}
+        QPushButton#ToggleButton {{
+            padding: 8px 12px;
+        }}
+        QPushButton#ToggleButton:checked {{
+            background: {accent};
+            color: #06111a;
+            border: none;
+        }}
         QPushButton#AccentButton {{
             background: {accent};
             color: #06111a;
@@ -293,6 +328,65 @@ def build_receiver_theme(accent: str) -> str:
 
 if PYSIDE_AVAILABLE:
 
+    class SpeedModePublisher:
+        def __init__(self, topic: str) -> None:
+            if not ROS_AVAILABLE:
+                raise RuntimeError(
+                    f"ROS2 Python packages are unavailable: {ROS_IMPORT_ERROR}"
+            )
+
+            self.topic = normalize_ros_topic_name(topic)
+            ros_log_dir = Path(
+                os.environ.get(
+                    "ROS_LOG_DIR",
+                    str(
+                        Path(os.environ.get("TMPDIR", "/tmp"))
+                        / "low_latency_stream_ros"
+                    ),
+                )
+            )
+            ros_log_dir.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("ROS_LOG_DIR", str(ros_log_dir))
+            self.context = rclpy.Context()
+            rclpy.init(args=None, context=self.context)
+            self.node = rclpy.create_node(
+                "low_latency_receiver_speed_mode",
+                context=self.context,
+            )
+            qos = QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            self.publisher = self.node.create_publisher(Bool, self.topic, qos)
+            self._lock = threading.Lock()
+            self._closed = False
+
+        def publish(self, enabled: bool) -> None:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("speed mode publisher is closed")
+
+                message = Bool()
+                message.data = bool(enabled)
+                self.publisher.publish(message)
+
+        def close(self) -> None:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closed = True
+
+                try:
+                    self.node.destroy_publisher(self.publisher)
+                    self.node.destroy_node()
+                finally:
+                    try:
+                        if rclpy.ok(context=self.context):
+                            rclpy.shutdown(context=self.context)
+                    except Exception:
+                        pass
+
     class MetadataListener(QtCore.QObject):
         metadata_received = QtCore.Signal(dict)
 
@@ -318,6 +412,13 @@ if PYSIDE_AVAILABLE:
                     self._socket.close()
                 except OSError:
                     pass
+            if (
+                self._thread is not None
+                and self._thread is not threading.current_thread()
+            ):
+                self._thread.join(timeout=1.0)
+                if not self._thread.is_alive():
+                    self._thread = None
 
         def _run(self) -> None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -378,6 +479,8 @@ if PYSIDE_AVAILABLE:
             self._last_preview_emit = 0.0
             self._max_preview_fps = 30.0
             self._last_dimensions = (0, 0)
+            self._pipeline_lock = threading.RLock()
+            self._sample_handler_id: int | None = None
 
         def build_pipeline(self) -> str:
             interface = str(self.listen_config.get("interface", "0.0.0.0"))
@@ -397,82 +500,145 @@ if PYSIDE_AVAILABLE:
 
         def stop(self) -> None:
             self._running = False
-            if self.pipeline is not None:
-                self.pipeline.set_state(Gst.State.NULL)
+            with self._pipeline_lock:
+                if self.appsink is not None:
+                    try:
+                        self.appsink.set_property("emit-signals", False)
+                    except Exception:
+                        pass
+                if self.pipeline is not None:
+                    self.pipeline.set_state(Gst.State.NULL)
 
         def run(self) -> None:
             pipeline_description = self.build_pipeline()
             LOGGER.debug("Receiver pipeline for %s: %s",
                          self.endpoint.key, pipeline_description)
 
-            self.pipeline = Gst.parse_launch(pipeline_description)
-            self.appsink = self.pipeline.get_by_name("preview_sink")
-            if self.appsink is None:
-                self.error_detected.emit("Failed to create appsink.")
-                return
+            try:
+                with self._pipeline_lock:
+                    self.pipeline = Gst.parse_launch(pipeline_description)
+                    self.appsink = self.pipeline.get_by_name("preview_sink")
+                    if self.appsink is None:
+                        self.error_detected.emit("Failed to create appsink.")
+                        return
 
-            self.appsink.connect("new-sample", self._on_new_sample)
-            bus = self.pipeline.get_bus()
+                    self._sample_handler_id = self.appsink.connect(
+                        "new-sample", self._on_new_sample)
+                    bus = self.pipeline.get_bus()
 
-            self.state_changed.emit("connecting")
-            self.pipeline.set_state(Gst.State.PLAYING)
-
-            message_mask = (
-                Gst.MessageType.ERROR
-                | Gst.MessageType.EOS
-                | Gst.MessageType.WARNING
-                | Gst.MessageType.STATE_CHANGED
-            )
-
-            while self._running:
-                message = bus.timed_pop_filtered(
-                    200 * Gst.MSECOND, message_mask)
-                if message is None:
-                    self._emit_periodic_stats()
-                    continue
-
-                if message.type == Gst.MessageType.ERROR:
-                    err, debug = message.parse_error()
-                    joined = f"{err}: {debug or ''}".strip()
-                    self.error_detected.emit(joined)
+                self.state_changed.emit("connecting")
+                with self._pipeline_lock:
+                    if not self._running or self.pipeline is None:
+                        return
+                    state_result = self.pipeline.set_state(Gst.State.PLAYING)
+                if state_result == Gst.StateChangeReturn.FAILURE:
+                    self.error_detected.emit(
+                        "Failed to set receiver pipeline to PLAYING.")
                     self.state_changed.emit("error")
-                    break
-                if message.type == Gst.MessageType.WARNING:
-                    warn, debug = message.parse_warning()
-                    LOGGER.warning("Stream warning for %s: %s %s",
-                                   self.endpoint.key, warn, debug)
-                if message.type == Gst.MessageType.EOS:
-                    self.state_changed.emit("ended")
-                    break
-                if (
-                    message.type == Gst.MessageType.STATE_CHANGED
-                    and message.src == self.pipeline
-                ):
-                    _old_state, new_state, _pending = message.parse_state_changed()
-                    if new_state == Gst.State.PLAYING:
-                        self.state_changed.emit("live")
+                    return
 
-            if self.pipeline is not None:
-                self.pipeline.set_state(Gst.State.NULL)
-                self.pipeline = None
+                message_mask = (
+                    Gst.MessageType.ERROR
+                    | Gst.MessageType.EOS
+                    | Gst.MessageType.WARNING
+                    | Gst.MessageType.STATE_CHANGED
+                )
+
+                while self._running:
+                    message = bus.timed_pop_filtered(
+                        200 * Gst.MSECOND, message_mask)
+                    if message is None:
+                        self._emit_periodic_stats()
+                        continue
+
+                    if message.type == Gst.MessageType.ERROR:
+                        err, debug = message.parse_error()
+                        joined = f"{err}: {debug or ''}".strip()
+                        self.error_detected.emit(joined)
+                        self.state_changed.emit("error")
+                        break
+                    if message.type == Gst.MessageType.WARNING:
+                        warn, debug = message.parse_warning()
+                        LOGGER.warning("Stream warning for %s: %s %s",
+                                       self.endpoint.key, warn, debug)
+                    if message.type == Gst.MessageType.EOS:
+                        self.state_changed.emit("ended")
+                        break
+                    if (
+                        message.type == Gst.MessageType.STATE_CHANGED
+                        and message.src == self.pipeline
+                    ):
+                        _old_state, new_state, _pending = message.parse_state_changed()
+                        if new_state == Gst.State.PLAYING:
+                            self.state_changed.emit("live")
+            except Exception as exc:
+                LOGGER.exception("Receiver pipeline failed for %s", self.endpoint.key)
+                self.error_detected.emit(str(exc))
+                self.state_changed.emit("error")
+            finally:
+                self._cleanup_pipeline()
+
+        def _cleanup_pipeline(self) -> None:
+            with self._pipeline_lock:
+                if self.appsink is not None:
+                    try:
+                        self.appsink.set_property("emit-signals", False)
+                    except Exception:
+                        pass
+                    if self._sample_handler_id is not None:
+                        try:
+                            self.appsink.disconnect(self._sample_handler_id)
+                        except Exception:
+                            pass
+                        self._sample_handler_id = None
+
+                if self.pipeline is not None:
+                    self.pipeline.set_state(Gst.State.NULL)
+                    self.pipeline.get_state(1 * Gst.SECOND)
+                    self.pipeline = None
+                self.appsink = None
 
         def _on_new_sample(self, sink: Gst.Element) -> Gst.FlowReturn:
+            if not self._running:
+                return Gst.FlowReturn.FLUSHING
+
             sample = sink.emit("pull-sample")
             if sample is None:
                 return Gst.FlowReturn.ERROR
 
             caps = sample.get_caps()
+            if caps is None or caps.get_size() == 0:
+                return Gst.FlowReturn.ERROR
             structure = caps.get_structure(0)
             width = int(structure.get_value("width"))
             height = int(structure.get_value("height"))
+            if width <= 0 or height <= 0:
+                return Gst.FlowReturn.ERROR
+
             buffer = sample.get_buffer()
+            if buffer is None:
+                return Gst.FlowReturn.ERROR
+
+            buffer_size = buffer.get_size()
+            min_size = width * height * 3
+            if buffer_size < min_size:
+                LOGGER.warning(
+                    "Dropping undersized RGB frame for %s: %s bytes for %sx%s",
+                    self.endpoint.key,
+                    buffer_size,
+                    width,
+                    height,
+                )
+                return Gst.FlowReturn.ERROR
 
             success, map_info = buffer.map(Gst.MapFlags.READ)
             if not success:
                 return Gst.FlowReturn.ERROR
 
             try:
-                bytes_per_line = buffer.get_size() // max(1, height)
+                bytes_per_line = buffer_size // height
+                if bytes_per_line < width * 3:
+                    return Gst.FlowReturn.ERROR
                 image = QtGui.QImage(
                     map_info.data,
                     width,
@@ -606,6 +772,7 @@ if PYSIDE_AVAILABLE:
         tile_selected = QtCore.Signal(object)
         remove_requested = QtCore.Signal(object)
         fullscreen_requested = QtCore.Signal(object)
+        screenshot_requested = QtCore.Signal(object)
         frame_available = QtCore.Signal(object)
         rotation_changed = QtCore.Signal(int)
 
@@ -628,6 +795,7 @@ if PYSIDE_AVAILABLE:
             self.low_latency_config = low_latency_config
             self.stream_thread: StreamThread | None = None
             self.last_frame: Any | None = None
+            self._preview_active = False
             self.preview_stats = {"preview_fps": 0.0, "width": 0, "height": 0}
             self.rotation = normalize_rotation(initial_rotation)
 
@@ -654,15 +822,22 @@ if PYSIDE_AVAILABLE:
             self.status_chip.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.status_chip.setMinimumWidth(72)
 
+            self.screenshot_button = QtWidgets.QPushButton("Shot")
+            self.screenshot_button.setToolTip("Save screenshot")
+            self.screenshot_button.setFixedSize(48, 36)
             self.rotate_button = QtWidgets.QPushButton("Rot")
+            self.rotate_button.setToolTip("Rotate preview")
             self.rotate_button.setFixedHeight(36)
             self.fullscreen_button = QtWidgets.QPushButton("⤢")
+            self.fullscreen_button.setToolTip("Fullscreen")
             self.fullscreen_button.setFixedSize(36, 36)
             self.remove_button = QtWidgets.QPushButton("✕")
+            self.remove_button.setToolTip("Remove stream")
             self.remove_button.setFixedSize(36, 36)
 
             header_layout.addLayout(title_box, 1)
             header_layout.addWidget(self.status_chip)
+            header_layout.addWidget(self.screenshot_button)
             header_layout.addWidget(self.rotate_button)
             header_layout.addWidget(self.fullscreen_button)
             header_layout.addWidget(self.remove_button)
@@ -690,6 +865,8 @@ if PYSIDE_AVAILABLE:
 
             self.video_label.clicked.connect(
                 lambda: self.tile_selected.emit(self))
+            self.screenshot_button.clicked.connect(
+                lambda: self.screenshot_requested.emit(self))
             self.rotate_button.clicked.connect(
                 lambda: self.tile_selected.emit(self))
             self.rotate_button.clicked.connect(self.rotate_clockwise)
@@ -734,6 +911,7 @@ if PYSIDE_AVAILABLE:
 
         def start_preview(self) -> None:
             self.stop_preview()
+            self._preview_active = True
             self.video_label.set_placeholder("Connecting…")
             self.stream_thread = StreamThread(
                 endpoint=self.endpoint,
@@ -750,9 +928,31 @@ if PYSIDE_AVAILABLE:
             if self.stream_thread is None:
                 return
 
-            self.stream_thread.stop()
-            self.stream_thread.wait(1500)
+            self._preview_active = False
+            thread = self.stream_thread
+            thread.stop()
+            if not thread.wait(5000):
+                LOGGER.warning(
+                    "Waiting for receiver thread to stop for %s.",
+                    self.endpoint.key,
+                )
+                thread.wait()
+
+            self._disconnect_stream_thread(thread)
             self.stream_thread = None
+
+        def _disconnect_stream_thread(self, thread: StreamThread) -> None:
+            connections = (
+                (thread.frame_ready, self._on_frame_ready),
+                (thread.state_changed, self._set_status),
+                (thread.stats_updated, self._update_stats),
+                (thread.error_detected, self._handle_error),
+            )
+            for signal, slot in connections:
+                try:
+                    signal.disconnect(slot)
+                except Exception:
+                    pass
 
         def restart_preview(
             self,
@@ -779,17 +979,23 @@ if PYSIDE_AVAILABLE:
             self._set_status("offline")
 
         def _on_frame_ready(self, image: Any) -> None:
+            if not self._preview_active:
+                return
             self.last_frame = image
             self.video_label.set_frame(image)
             self.frame_available.emit(image)
 
         def _handle_error(self, message: str) -> None:
+            if not self._preview_active:
+                return
             self.endpoint.last_error = message
             self.endpoint.status = "error"
             self._set_status("error")
             self.video_label.set_placeholder(f"Stream error\n{message}")
 
         def _update_stats(self, stats: dict[str, Any]) -> None:
+            if not self._preview_active:
+                return
             self.preview_stats = stats
             self._refresh_text()
 
@@ -903,6 +1109,8 @@ if PYSIDE_AVAILABLE:
             self.tiles: dict[str, VideoTile] = {}
             self.fullscreen_windows: dict[str, FullscreenMirrorWindow] = {}
             self.selected_tile: VideoTile | None = None
+            self.speed_mode_publisher: SpeedModePublisher | None = None
+            self.speed_mode_enabled = False
 
             self.config.setdefault("low_latency", {}).pop("mode_name", None)
 
@@ -918,6 +1126,7 @@ if PYSIDE_AVAILABLE:
             self._refresh_camera_sets()
             self.refresh_camera_list()
             self.statusBar().showMessage("Ready.")
+            self._init_speed_mode_publisher()
 
             listen = self.listen_config()
             self.metadata_listener = MetadataListener(
@@ -955,6 +1164,72 @@ if PYSIDE_AVAILABLE:
 
         def theme_accent(self) -> str:
             return str(self.config.get("ui", {}).get("theme_accent", "#37C8FF"))
+
+        def speed_mode_topic(self) -> str:
+            return normalize_ros_topic_name(
+                self.config.get("ui", {}).get("speed_mode_topic", "/speed_mode")
+            )
+
+        def _init_speed_mode_publisher(self) -> None:
+            topic = self.speed_mode_topic()
+            self.max_speed_button.setToolTip(f"Publish Bool to {topic}")
+            if not ROS_AVAILABLE:
+                self.max_speed_button.setEnabled(False)
+                self.max_speed_button.setToolTip(
+                    f"ROS2 publisher unavailable: {ROS_IMPORT_ERROR}"
+                )
+                LOGGER.warning("ROS2 speed mode publisher unavailable: %s",
+                               ROS_IMPORT_ERROR)
+                return
+
+            try:
+                self.speed_mode_publisher = SpeedModePublisher(topic)
+                self.speed_mode_publisher.publish(False)
+            except Exception as exc:
+                self.speed_mode_publisher = None
+                self.max_speed_button.setEnabled(False)
+                self.max_speed_button.setToolTip(
+                    f"ROS2 speed mode publisher failed: {exc}"
+                )
+                LOGGER.exception("Failed to initialize speed mode publisher")
+                return
+
+            self.statusBar().showMessage(
+                f"Publishing max speed state on {topic} (default false).",
+                3000,
+            )
+
+        def _handle_speed_mode_toggled(self, enabled: bool) -> None:
+            if self.speed_mode_publisher is None:
+                self.max_speed_button.blockSignals(True)
+                self.max_speed_button.setChecked(False)
+                self.max_speed_button.blockSignals(False)
+                self.statusBar().showMessage(
+                    "Speed mode publisher is unavailable.",
+                    4000,
+                )
+                return
+
+            try:
+                self.speed_mode_publisher.publish(enabled)
+            except Exception as exc:
+                self.max_speed_button.blockSignals(True)
+                self.max_speed_button.setChecked(self.speed_mode_enabled)
+                self.max_speed_button.blockSignals(False)
+                self.statusBar().showMessage(
+                    f"Failed to publish speed mode: {exc}",
+                    5000,
+                )
+                LOGGER.exception("Failed to publish speed mode")
+                return
+
+            self.speed_mode_enabled = bool(enabled)
+            state_text = "ON" if enabled else "OFF"
+            value_text = str(enabled).lower()
+            self.statusBar().showMessage(
+                f"Max Speed {state_text}; published {value_text} to {self.speed_mode_topic()}.",
+                3000,
+            )
 
         def _available_screen_geometry(self) -> Any | None:
             screen = self.screen() or QtGui.QGuiApplication.primaryScreen()
@@ -1178,6 +1453,12 @@ if PYSIDE_AVAILABLE:
             rotation_row.addWidget(self.rotate_selected_button)
             rotation_row.addWidget(self.reset_rotation_button)
             control_layout.addLayout(rotation_row)
+
+            screenshot_row = QtWidgets.QHBoxLayout()
+            self.screenshot_selected_button = QtWidgets.QPushButton(
+                "Save Screenshot")
+            screenshot_row.addWidget(self.screenshot_selected_button)
+            control_layout.addLayout(screenshot_row)
             left_layout.addWidget(control_card)
 
             wall_actions = QtWidgets.QFrame()
@@ -1221,7 +1502,13 @@ if PYSIDE_AVAILABLE:
             self.toggle_sidebar_button = QtWidgets.QPushButton("◂ Hide Sidebar")
             self.toggle_sidebar_button.setObjectName("AccentButton")
             self.toggle_sidebar_button.setFixedWidth(140)
+            self.max_speed_button = QtWidgets.QPushButton("Max Speed")
+            self.max_speed_button.setObjectName("ToggleButton")
+            self.max_speed_button.setCheckable(True)
+            self.max_speed_button.setFixedWidth(110)
+            self.max_speed_button.setToolTip("Publish false/true to speed mode")
             right_header_layout.addWidget(self.toggle_sidebar_button)
+            right_header_layout.addWidget(self.max_speed_button)
             right_header_layout.addStretch(1)
             right_layout.addWidget(self.right_header)
 
@@ -1267,10 +1554,13 @@ if PYSIDE_AVAILABLE:
             self.rotate_selected_button.clicked.connect(self.rotate_selected_tile)
             self.reset_rotation_button.clicked.connect(
                 self.reset_selected_tile_rotation)
+            self.screenshot_selected_button.clicked.connect(
+                self.capture_selected_screenshot)
             self.wall_fullscreen_button.clicked.connect(
                 self.toggle_wall_fullscreen)
             self.clear_all_button.clicked.connect(self.clear_all_tiles)
             self.toggle_sidebar_button.clicked.connect(self.toggle_sidebar)
+            self.max_speed_button.toggled.connect(self._handle_speed_mode_toggled)
 
         def feed_rotations(self) -> dict[str, int]:
             ui = self.config.setdefault("ui", {})
@@ -1435,6 +1725,7 @@ if PYSIDE_AVAILABLE:
             tile.tile_selected.connect(self.select_tile)
             tile.remove_requested.connect(self.remove_tile)
             tile.fullscreen_requested.connect(self.open_tile_fullscreen)
+            tile.screenshot_requested.connect(self.capture_tile_screenshot)
             tile.rotation_changed.connect(
                 lambda rotation, key=key: self._persist_tile_rotation(key, rotation))
             self.tiles[key] = tile
@@ -1589,6 +1880,54 @@ if PYSIDE_AVAILABLE:
 
             QtCore.QTimer.singleShot(50, self._sync_responsive_layout)
             QtCore.QTimer.singleShot(100, self._rebuild_grid)
+
+        def capture_selected_screenshot(self) -> None:
+            if self.selected_tile is None:
+                self.statusBar().showMessage("Select an active stream first.", 3000)
+                return
+            self.capture_tile_screenshot(self.selected_tile)
+
+        def capture_tile_screenshot(self, tile: VideoTile | object) -> None:
+            if not isinstance(tile, VideoTile):
+                return
+            if tile.last_frame is None or tile.last_frame.isNull():
+                self.statusBar().showMessage(
+                    "No active video frame is available to save.",
+                    3000,
+                )
+                return
+
+            timestamp = time.strftime("%Y%m%d_%H%M%S")
+            camera_name = safe_filename_part(tile.endpoint.camera_name)
+            default_name = f"screenshot_{camera_name}_{timestamp}.png"
+            file_path, _selected_filter = QtWidgets.QFileDialog.getSaveFileName(
+                self,
+                f"Save Screenshot - {tile.endpoint.camera_name}",
+                default_name,
+                "PNG Images (*.png);;JPEG Images (*.jpg);;All Files (*)",
+            )
+            if not file_path:
+                return
+
+            image = tile.last_frame
+            if tile.rotation:
+                transform = QtGui.QTransform()
+                transform.rotate(tile.rotation)
+                image = image.transformed(
+                    transform,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+
+            if image.save(file_path):
+                self.statusBar().showMessage(
+                    f"Screenshot saved: {os.path.basename(file_path)}",
+                    4000,
+                )
+            else:
+                self.statusBar().showMessage(
+                    "Error occurred while saving screenshot.",
+                    5000,
+                )
 
         def _control_profile(self) -> dict[str, int]:
             return {
@@ -1766,6 +2105,14 @@ if PYSIDE_AVAILABLE:
             write_yaml_file(self.config_path, self.config)
 
         def closeEvent(self, event) -> None:
+            if self.speed_mode_publisher is not None:
+                try:
+                    self.speed_mode_publisher.publish(False)
+                except Exception:
+                    LOGGER.exception("Failed to publish speed mode false on exit")
+                finally:
+                    self.speed_mode_publisher.close()
+                    self.speed_mode_publisher = None
             self.metadata_listener.stop()
             for window in list(self.fullscreen_windows.values()):
                 window.close()
