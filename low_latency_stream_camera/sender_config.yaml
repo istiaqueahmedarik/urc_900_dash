@@ -1,0 +1,58 @@
+# Identity rules:
+# - The receiver matches a camera by network.sender_id + cameras[].id.
+# - The display name is only for humans and can be changed freely.
+# - With sender_id=rig-a and camera id=front, the receiver key becomes rig-a/front.
+network:
+  sender_id: rig-a  # Must match receiver_config.yaml -> known_senders[].id
+  sender_name: Rig A
+  control_port: 5700
+receiver:
+  ip: 127.0.0.1
+  metadata_port: 5600
+  heartbeat_hz: 2
+transport:
+  mtu: 1200
+  udp_buffer_size: 1048576
+  srt_latency_ms: 10
+cameras:
+  - id: front  # Must match receiver_config.yaml -> known_senders[].cameras[].id
+    name: Front Camera  # Display label only
+    device: /dev/video0
+    video_port: 5000
+    width: 640
+    height: 360
+    fps: 20
+    bitrate: 2000
+    enabled: true
+    test_source: true
+  - id: back  # Must match receiver_config.yaml -> known_senders[].cameras[].id
+    name: Back Camera  # Display label only
+    codec: h264
+    device: /dev/video6
+    video_port: 5001
+    width: 640
+    height: 360
+    fps: 20
+    bitrate: 2000
+    enabled: true
+    test_source: false
+  - id: side  # Must match receiver_config.yaml -> known_senders[].cameras[].id
+    name: Side Camera  # Display label only
+    codec: h264
+    device: /dev/video2
+    video_port: 5002
+    width: 640
+    height: 480
+    fps: 30
+    bitrate: 500
+    enabled: true
+    test_source: false
+
+# Hardware acceleration for encoding:
+#   "auto"  - Use VA-API/QSV/NVENC if available (recommended)
+#   "vaapi" - Force Intel/AMD VA-API
+#   "qsv"   - Force Intel QuickSync (oneAPI)
+#   "nvenc" - Force NVIDIA NVENC
+#   "none"  - Force software encoding (x264)
+encoder:
+  hw_accel: auto

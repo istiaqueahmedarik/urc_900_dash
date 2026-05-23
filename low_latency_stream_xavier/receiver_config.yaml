@@ -1,0 +1,54 @@
+# Matching rules:
+# - known_senders[].id must match sender_config.yaml -> network.sender_id
+# - known_senders[].cameras[].id must match sender_config.yaml -> cameras[].id
+# - camera_sets[].cameras entries always use sender_id/camera_id
+# - The name fields are only labels for the GUI and do not need to match exactly
+listen:
+  interface: 0.0.0.0
+  metadata_port: 5600
+  udp_buffer_size: 1048576
+  mtu: 1200
+low_latency:
+  srt_latency_ms: 10
+  appsink_max_buffers: 1
+  drop_old_frames: true
+known_senders:
+  - id: rig-a  # Matches sender_config.yaml -> network.sender_id
+    name: Rig A
+    ip: 192.168.1.134
+    control_port: 5700
+    cameras:
+      - id: front  # Matches sender_config.yaml -> cameras[].id
+        name: Front Camera  # Display label only
+        video_port: 5000
+        width: 480
+        height: 240
+        fps: 15
+        bitrate: 1500
+      - id: back  # Matches sender_config.yaml -> cameras[].id
+        name: Back Camera  # Display label only
+        video_port: 5001
+        width: 480
+        height: 240
+        fps: 15
+        bitrate: 1500
+      - id: side  # Matches sender_config.yaml -> cameras[].id
+        name: Side Camera  # Display label only
+        video_port: 5002
+        width: 640
+        height: 360
+        fps: 20
+        bitrate: 2000
+
+camera_sets:
+  - name: All Cameras
+    cameras:
+      - rig-a/front  # sender_id/camera_id
+      - rig-a/back
+      - rig-a/side
+ui:
+  start_fullscreen: false
+  auto_add_first_camera: false
+  default_width: 1600
+  default_height: 900
+  theme_accent: '#37C8FF'
